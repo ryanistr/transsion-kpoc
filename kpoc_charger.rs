@@ -48,6 +48,7 @@ const LOGO_WAVE_FIRST: usize = 15; // wave crests (entries 15..=24)
 const LOGO_WAVE_LAST: usize = 24;
 const LOGO_GREEN_BASE: usize = 35; // chassis, cable, battery well
 const LOGO_GREEN_ROW: usize = 36; // 224x1 green bar
+const LOGO_RED_BASE: usize = 41; // red variant of cable and well base
 
 const WELL_X: usize = 427;
 const WELL_W: usize = 224;
@@ -986,12 +987,12 @@ fn read_at(f: &mut File, off: u64, buf: &mut [u8]) -> std::io::Result<()> {
 }
 
 fn should_load_entry(idx: usize) -> bool {
-    matches!(idx, LOGO_FULL..=LOGO_WAVE_LAST | LOGO_GREEN_BASE | LOGO_GREEN_ROW)
+    matches!(idx, LOGO_FULL..=LOGO_WAVE_LAST | LOGO_GREEN_BASE | LOGO_GREEN_ROW | LOGO_RED_BASE)
 }
 
 fn expected_entry_bytes(idx: usize, fb_bytes: usize) -> usize {
     match idx {
-        1 | 2 | 3 | LOGO_GREEN_BASE => fb_bytes,
+        1 | 2 | 3 | LOGO_GREEN_BASE | LOGO_RED_BASE => fb_bytes,
         4..=13 => DIGIT_W * DIGIT_H * 4,
         LOGO_PCT => PCT_W * PCT_H * 4,
         LOGO_WAVE_FIRST..=LOGO_WAVE_LAST => WAVE_W * WAVE_H * 4,
@@ -1223,29 +1224,59 @@ fn draw_black(dst: &mut [u8], s: &Surf) {
     fill_black(dst, s);
 }
 
-/// Fill the charging battery well (entry 35 base + entry 36 green row)
-/// upward to match `cap` (0..=99%), with an animated 12px wave crest (entries 15..=24)
-/// at the top surface cycling every 200 ms.
+fn green_to_red(p: &[u8]) -> [u8; 4] {
+    let b = p[0] as u32;
+    let g = p[1] as u32;
+    let r = p[2] as u32;
+    let a = p[3];
+    if a == 0 || (b == 0 && g == 0 && r == 0) {
+        return [0, 0, 0, a];
+    }
+    // Scale channels so green row [78, 182, 37, 255] matches red base [30, 35, 184, 255]
+    let new_r = (g * 184 / 182).min(255) as u8;
+    let new_g = (r * 35 / 37).min(255) as u8;
+    let new_b = (b * 30 / 78).min(255) as u8;
+    [new_b, new_g, new_r, a]
+}
+
+fn make_red_row(green_row: &[u8]) -> Vec<u8> {
+    let mut red_row = vec![0u8; green_row.len()];
+    for (src, dst) in green_row.chunks_exact(4).zip(red_row.chunks_exact_mut(4)) {
+        dst.copy_from_slice(&green_to_red(src));
+    }
+    red_row
+}
+
 fn draw_anim_normal(dst: &mut [u8], s: &Surf, tab: &LogoTable, frame: usize, cap: i32) {
     if !tab.have(LOGO_GREEN_BASE) || !tab.have(LOGO_GREEN_ROW) {
         loge!("draw_anim_normal: base or row missing");
         return;
     }
-    let base = tab.entries[LOGO_GREEN_BASE].as_ref().unwrap();
-    let row = tab.entries[LOGO_GREEN_ROW].as_ref().unwrap();
-    if base.len() != s.frame_bytes() || row.len() != WELL_W * 4 {
+    let use_red = cap <= 20;
+    let base_idx = if use_red && tab.have(LOGO_RED_BASE) {
+        LOGO_RED_BASE
+    } else {
+        LOGO_GREEN_BASE
+    };
+    let base = tab.entries[base_idx].as_ref().unwrap();
+    let row_green = tab.entries[LOGO_GREEN_ROW].as_ref().unwrap();
+    if base.len() != s.frame_bytes() || row_green.len() != WELL_W * 4 {
         loge!("draw_anim_normal: bad base or row size");
         return;
     }
-    // 1. Offscreen scratch buffer for atomic presentation without black-flash tearing
     let mut scratch = base.clone();
 
-    // 2. Static fill height for the battery capacity (no synthetic oscillating delta)
     let fill_y = (WELL_Y_BOT as i32 - (WELL_H as i32 * cap.clamp(0, 100)) / 100)
         .clamp(WELL_Y_TOP as i32, WELL_Y_BOT as i32) as usize;
 
-    // 3. Fill solid green rows from fill_y down to the bottom of the well
     if cap > 0 {
+        let red_row;
+        let row: &[u8] = if use_red {
+            red_row = make_red_row(row_green);
+            &red_row
+        } else {
+            row_green
+        };
         for y in fill_y..=WELL_Y_BOT {
             if y >= s.h || WELL_X + WELL_W > s.w {
                 break;
@@ -1255,7 +1286,6 @@ fn draw_anim_normal(dst: &mut [u8], s: &Surf, tab: &LogoTable, frame: usize, cap
         }
     }
 
-    // 4. Wave crest at surface: cycle entries 15..=24 (224x12) when cap <= 90
     if cap <= 90 {
         let wave_idx = LOGO_WAVE_FIRST + (frame % 10);
         if tab.have(wave_idx) {
@@ -1269,22 +1299,23 @@ fn draw_anim_normal(dst: &mut [u8], s: &Surf, tab: &LogoTable, frame: usize, cap
                     }
                     let d_off = y * s.row_bytes + WELL_X * 4;
                     let w_off = r * WAVE_W * 4;
-                    scratch[d_off..d_off + WAVE_W * 4].copy_from_slice(&wave[w_off..w_off + WAVE_W * 4]);
+                    let wave_slice = &wave[w_off..w_off + WAVE_W * 4];
+                    if use_red {
+                        for (src, dst_px) in wave_slice.chunks_exact(4).zip(scratch[d_off..d_off + WAVE_W * 4].chunks_exact_mut(4)) {
+                            dst_px.copy_from_slice(&green_to_red(src));
+                        }
+                    } else {
+                        scratch[d_off..d_off + WAVE_W * 4].copy_from_slice(wave_slice);
+                    }
                 }
             }
         }
     }
 
-    // 5. Draw live battery percent
     draw_percent(&mut scratch, s, tab, cap);
-
-    // 6. Blit finished frame into dst atomically
     dst.copy_from_slice(&scratch);
 }
 
-/// Update only the 12-row wave crest (224x12) directly in the active framebuffer.
-/// Leaves the background, green well fill, and digits untouched, eliminating redraw
-/// flicker / tearing on a single dumb buffer.
 fn draw_anim_wave_only(dst: &mut [u8], s: &Surf, tab: &LogoTable, frame: usize, cap: i32) {
     if cap > 90 || !tab.have(LOGO_GREEN_BASE) || !tab.have(LOGO_GREEN_ROW) {
         return;
@@ -1296,6 +1327,7 @@ fn draw_anim_wave_only(dst: &mut [u8], s: &Surf, tab: &LogoTable, frame: usize, 
         let wave = tab.entries[wave_idx].as_ref().unwrap();
         if wave.len() == WAVE_W * WAVE_H * 4 {
             let wave_y = fill_y.saturating_sub(WAVE_H).max(WELL_Y_TOP);
+            let use_red = cap <= 20;
             for r in 0..WAVE_H {
                 let y = wave_y + r;
                 if y >= s.h || WELL_X + WAVE_W > s.w {
@@ -1303,7 +1335,14 @@ fn draw_anim_wave_only(dst: &mut [u8], s: &Surf, tab: &LogoTable, frame: usize, 
                 }
                 let d_off = y * s.row_bytes + WELL_X * 4;
                 let w_off = r * WAVE_W * 4;
-                dst[d_off..d_off + WAVE_W * 4].copy_from_slice(&wave[w_off..w_off + WAVE_W * 4]);
+                let wave_slice = &wave[w_off..w_off + WAVE_W * 4];
+                if use_red {
+                    for (src, dst_px) in wave_slice.chunks_exact(4).zip(dst[d_off..d_off + WAVE_W * 4].chunks_exact_mut(4)) {
+                        dst_px.copy_from_slice(&green_to_red(src));
+                    }
+                } else {
+                    dst[d_off..d_off + WAVE_W * 4].copy_from_slice(wave_slice);
+                }
             }
         }
     }
@@ -2652,6 +2691,18 @@ mod tests {
         let p99 = px(&dst99, &s, WELL_X + WELL_W / 2, WELL_Y_TOP + 10);
         assert!(p99[1] > 150 && p99[2] < 100, "99% must be green near top, got {:?}", p99);
 
+        // at 20% the well fill is red
+        let mut dst20 = vec![0u8; s.row_bytes * s.h];
+        draw_ui(&mut dst20, &s, &t, UiMode::Anim, 0, 20);
+        let p20 = px(&dst20, &s, WELL_X + 50, WELL_Y_BOT - 10);
+        assert!(p20[2] > 150 && p20[1] < 100, "20% must be red fill, got {:?}", p20);
+
+        // at 21% the well fill is green
+        let mut dst21 = vec![0u8; s.row_bytes * s.h];
+        draw_ui(&mut dst21, &s, &t, UiMode::Anim, 0, 21);
+        let p21 = px(&dst21, &s, WELL_X + 50, WELL_Y_BOT - 10);
+        assert!(p21[1] > 150 && p21[2] < 100, "21% must be green fill, got {:?}", p21);
+
         // at 0% '0%' is drawn centered
         let mut dst0 = vec![0u8; s.row_bytes * s.h];
         draw_ui(&mut dst0, &s, &t, UiMode::Anim, 0, 0);
@@ -2714,6 +2765,41 @@ mod tests {
     }
 
     #[test]
+    fn anim_fill_color_threshold_20_percent() {
+        let path = match std::env::var("KPOC_TEST_LOGO") {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        let s = panel_surf();
+        let t = table_load_from(&[&path], s.frame_bytes()).expect("table must load");
+
+        // 0..=20% must use red fill; > 20% must use green fill
+        for cap in [0, 5, 10, 20] {
+            let mut dst = vec![0u8; s.row_bytes * s.h];
+            draw_ui(&mut dst, &s, &t, UiMode::Anim, 0, cap);
+            if cap > 0 {
+                let p = px(&dst, &s, WELL_X + 50, WELL_Y_BOT - 10);
+                assert!(p[2] > 150 && p[1] < 100, "cap {} must have red fill, got {:?}", cap, p);
+            }
+            let fill_y = (WELL_Y_BOT as i32 - (WELL_H as i32 * cap) / 100) as usize;
+            let wave_y = fill_y.saturating_sub(WAVE_H).max(WELL_Y_TOP);
+            let p_wave = px(&dst, &s, WELL_X + 50, wave_y + 6);
+            assert!(p_wave[2] > p_wave[1], "cap {} wave must be reddish, got {:?}", cap, p_wave);
+        }
+
+        for cap in [21, 25, 50, 90] {
+            let mut dst = vec![0u8; s.row_bytes * s.h];
+            draw_ui(&mut dst, &s, &t, UiMode::Anim, 0, cap);
+            let p = px(&dst, &s, WELL_X + 50, WELL_Y_BOT - 10);
+            assert!(p[1] > 150 && p[2] < 100, "cap {} must have green fill, got {:?}", cap, p);
+            let fill_y = (WELL_Y_BOT as i32 - (WELL_H as i32 * cap) / 100) as usize;
+            let wave_y = fill_y.saturating_sub(WAVE_H).max(WELL_Y_TOP);
+            let p_wave = px(&dst, &s, WELL_X + 50, wave_y + 6);
+            assert!(p_wave[1] > p_wave[2], "cap {} wave must be greenish, got {:?}", cap, p_wave);
+        }
+    }
+
+    #[test]
     fn anim_wave_only_preserves_surroundings() {
         let path = match std::env::var("KPOC_TEST_LOGO") {
             Ok(p) => p,
@@ -2753,7 +2839,7 @@ mod tests {
         assert_eq!(t.count, 61, "logo table has 61 entries");
 
         // Selective loading: full frames
-        for i in [LOGO_LOW, LOGO_OVTEMP, LOGO_FULL, LOGO_GREEN_BASE] {
+        for i in [LOGO_LOW, LOGO_OVTEMP, LOGO_FULL, LOGO_GREEN_BASE, LOGO_RED_BASE] {
             assert!(t.have(i), "entry {} missing", i);
             assert_eq!(
                 t.entries[i].as_ref().unwrap().len(),
