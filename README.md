@@ -16,6 +16,29 @@ This project provides a standalone, fully static replacement service that runs d
 - **Zero External Dependencies**: Implemented in standard Rust using handwritten system bindings (DRM, Netlink, evdev, zlib FFI). Compiles to a self-contained static binary with zero dynamic library dependencies (`DT_NEEDED`).
 - **Power Key and Power Management**: Debounces `/dev/input/event*` power key events: short presses toggle the display panel on or off, while a sustained hold past 1.2 seconds reboots the device into Android OS. Holds `kpoc_anim` wakelock to prevent kernel sleep while charging.
 
+## Central debug logging
+
+All verbose logging in this repo is gated by one property shared across the
+Rianixia HALs:
+
+```
+persist.vendor.rianixia.debug   # vendor alias, checked FIRST
+persist.sys.rianixia.debug      # canonical property
+```
+
+Set either to `1` or `true` (case-insensitive) to enable, for example:
+
+```sh
+adb root
+adb shell setprop persist.sys.rianixia.debug 1
+```
+
+Unset, `0`, `false` or any other value disables verbose logging. Production
+devices are quiet by default. ERROR/FATAL lines for genuine failures are
+always emitted. Diagnostic-only hooks (instance-suffix overrides, dump
+triggers, runtime log-level switches) are honoured only while this debug prop
+is enabled.
+
 ## Building
 
 ### Device Binary (aarch64 Android)

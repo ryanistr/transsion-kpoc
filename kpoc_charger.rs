@@ -247,6 +247,51 @@ const Z_BUF_ERROR: c_int = -5;
 
 static KMSG: Mutex<Option<File>> = Mutex::new(None);
 
+// ------------------------------------------------------------------ //
+// central debug gate: persist.vendor.rianixia.debug (alias, first) and  //
+// persist.sys.rianixia.debug. "1"/"true" enable, everything else off.  //
+// ------------------------------------------------------------------ //
+
+#[cfg(target_os = "android")]
+extern "C" {
+    fn __system_property_get(name: *const std::os::raw::c_char,
+                             value: *mut std::os::raw::c_char) -> c_int;
+}
+
+fn debug_prop(name: &str) -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        use std::ffi::{CStr, CString};
+        const PROP_VALUE_MAX: usize = 92;
+        let name_c = CString::new(name).ok()?;
+        let mut buf = [0u8; PROP_VALUE_MAX];
+        let n = unsafe { __system_property_get(name_c.as_ptr(), buf.as_mut_ptr() as *mut _) };
+        if n <= 0 {
+            return None;
+        }
+        CStr::from_bytes_with_nul(&buf[..=n as usize])
+            .ok()
+            .map(|s| s.to_string_lossy().into_owned())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        // No property service off-target; env var is a host-test aid only.
+        std::env::var(name).ok().filter(|v| !v.is_empty())
+    }
+}
+
+fn debug_enabled() -> bool {
+    for key in [
+        "persist.vendor.rianixia.debug",
+        "persist.sys.rianixia.debug",
+    ] {
+        if let Some(value) = debug_prop(key) {
+            return value == "1" || value.eq_ignore_ascii_case("true");
+        }
+    }
+    false
+}
+
 fn klog(level: &str, args: std::fmt::Arguments) {
     let line = format!("<{}>kpoc: {}\n", level, args);
     #[cfg(test)]
@@ -261,7 +306,11 @@ fn klog(level: &str, args: std::fmt::Arguments) {
 }
 
 macro_rules! logi {
-    ($($a:tt)*) => { klog("6", format_args!($($a)*)) };
+    ($($a:tt)*) => {
+        if debug_enabled() {
+            klog("6", format_args!($($a)*));
+        }
+    };
 }
 macro_rules! loge {
     ($($a:tt)*) => { klog("3", format_args!($($a)*)) };
